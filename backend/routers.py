@@ -4,6 +4,7 @@ from typing import List, Dict, Any
 import crud, schemas
 from database import get_db, get_sql_queries
 import models
+from sqlalchemy import func
 
 router = APIRouter()
 
@@ -210,3 +211,76 @@ def get_owners_with_specific_lastname(db: Session = Depends(get_db)):
     if result is None:
         raise HTTPException(status_code=404, detail="Таких фамилий нет")
     return create_response_with_sql(result)
+
+# ==================== НОВАЯ АНАЛИТИКА ====================
+
+@router.get("/analytics/moves-current-month", tags=["📊 Аналитика"])
+def get_moves_current_month(db: Session = Depends(get_db)):
+    """
+    Базовый уровень: получить все перемещения в текущем месяце
+    """
+    current_year_month = func.strftime('%Y-%m', func.date('now'))
+    moves = db.query(models.Move).filter(
+        func.strftime('%Y-%m', models.Move.dt) == current_year_month
+    ).all()
+    return create_response_with_sql(moves)
+
+
+@router.get("/analytics/moves-by-weekday", tags=["📊 Аналитика"])
+def get_moves_by_weekday(db: Session = Depends(get_db)):
+    """
+    Продвинутый уровень: перемещения с названием дня недели,
+    отсортированные по убыванию стоимости (price)
+    """
+    # SQLAlchemy не имеет прямого CASE для недели, но можно использовать raw SQL
+    # или вычислить день недели через func.strftime. В SQLite %w возвращает 0-6.
+    # Для наглядности используем raw SQL в этом эндпоинте, так как он уже использует
+    # create_response_with_sql, который сохранит запросы.
+    sql = """
+        SELECT *,
+            CASE strftime('%w', dt)
+                WHEN '0' THEN 'Sunday'
+                WHEN '1' THEN 'Monday'
+                WHEN '2' THEN 'Tuesday'
+                WHEN '3' THEN 'Wednesday'
+                WHEN '4' THEN 'Thursday'
+                WHEN '5' THEN 'Friday'
+                WHEN '6' THEN 'Saturday'
+            END AS weekday
+        FROM moves
+        ORDER BY price DESC
+    """
+    # Выполняем сырой SQL через connection
+    result = db.execute(sql).fetchall()
+    # Преобразуем в список словарей для сериализации
+    moves_data = []
+    for row in result:
+        moves_data.append({
+            "id": row[0],
+            "wing_id": row[1],
+            "place_id": row[2],
+            "price": row[3],
+            "dt": row[4],
+            "weekday": row[5]
+        })
+    return create_response_with_sql(moves_data)
+
+
+@router.get("/analytics/moves-seasonality", tags=["📊 Аналитика"])
+def get_moves_seasonality(db: Session = Depends(get_db)):
+    """
+    Анализ сезонности спроса: группировка по месяцам с подсчётом активности
+    и средней стоимости.
+    """
+    results = db.query(
+        func.strftime('%Y-%m', models.Move.dt).label('month'),
+        func.count(models.Move.id).label('activity'),
+        func.avg(models.Move.price).label('avg_cost')
+    ).group_by('month').order_by('month').all()
+    
+    # Преобразуем в список словарей
+    seasonality_data = [
+        {"month": r.month, "activity": r.activity, "avg_cost": r.avg_cost}
+        for r in results
+    ]
+    return create_response_with_sql(seasonality_data)
